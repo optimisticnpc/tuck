@@ -19,6 +19,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var isCollapsed = false
     private let defaults = UserDefaults.standard
 
+    // Guard against swallowing icons you never chose to hide. macOS puts a
+    // newly appearing menu bar icon at the far left, which is behind the
+    // divider. When hiding, Tuck counts the icons behind the divider; if that
+    // count grows while hidden, it shows everything again so nothing vanishes
+    // silently.
+    private var hiddenCountWhenTucked = 0
+    private var watchTimer: Timer?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // autosaveName makes macOS remember where you ⌘-drag each item.
         toggle.autosaveName = "TuckToggle"
@@ -128,11 +136,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func applyCollapsed(_ collapse: Bool) {
         isCollapsed = collapse
+        watchTimer?.invalidate()
+        watchTimer = nil
+        if collapse {
+            // Give the bar a moment to re-lay out, then record what's hidden.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                guard let self, self.isCollapsed else { return }
+                self.hiddenCountWhenTucked = self.iconsBehindDivider()
+                self.watchTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+                    self?.checkForNewlySwallowedIcons()
+                }
+            }
+        }
         divider.length = collapse ? collapsedDividerLength : NSStatusItem.variableLength
         divider.button?.image = collapse ? nil : Self.dividerImage
         let symbol = collapse ? "chevron.left" : "chevron.right"
         let label = collapse ? "Show hidden icons" : "Hide icons"
         toggle.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
+    }
+
+    private func checkForNewlySwallowedIcons() {
+        guard isCollapsed else { return }
+        let now = iconsBehindDivider()
+        if now > hiddenCountWhenTucked {
+            // Something new slid in behind the divider. Show it rather than
+            // hide it without being asked. Clicking the arrow again accepts
+            // the new set as hidden.
+            applyCollapsed(false)
+        } else if now < hiddenCountWhenTucked {
+            // A hidden app quit; lower the baseline so its return isn't
+            // treated as a new icon.
+            hiddenCountWhenTucked = now
+        }
+    }
+
+    /// Counts menu bar icon windows that sit entirely left of the divider.
+    /// Uses window positions only (no window titles), so it needs no
+    /// Screen Recording permission.
+    private func iconsBehindDivider() -> Int {
+        guard let dividerFrame = divider.button?.window?.frame,
+              let primaryHeight = NSScreen.screens.first?.frame.height else { return 0 }
+        // Window-list coordinates have their origin at the top-left of the
+        // primary display; AppKit's are bottom-left. Convert the divider's top
+        // edge so we only count icons on the same display's menu bar (each
+        // display has its own copy of every icon).
+        let dividerTop = primaryHeight - dividerFrame.maxY
+        // .optionAll, not .optionOnScreenOnly: icons pushed off screen are
+        // left out of the on-screen list, and those are the ones to count.
+        let windows = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID)
+            as? [[String: Any]] ?? []
+        let statusLayer = Int(CGWindowLevelForKey(.statusWindow))
+        var count = 0
+        for window in windows {
+            guard (window[kCGWindowLayer as String] as? Int) == statusLayer,
+                  let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
+                  let x = bounds["X"], let y = bounds["Y"], let width = bounds["Width"],
+                  abs(y - dividerTop) < 2, width < 1_000 else { continue }
+            if x + width <= dividerFrame.minX + 1 { count += 1 }
+        }
+        return count
     }
 
     private func dividerIsLeftOfToggle() -> Bool {
