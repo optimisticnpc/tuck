@@ -24,8 +24,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // divider. When hiding, Tuck counts the icons behind the divider; if that
     // count grows while hidden, it shows everything again so nothing vanishes
     // silently.
-    private var hiddenCountWhenTucked = 0
+    // nil until the first good reading after hiding; that reading becomes
+    // the baseline.
+    private var hiddenCountWhenTucked: Int?
     private var watchTimer: Timer?
+    // How many checks in a row have seen more hidden icons than the baseline.
+    // The count must stay high for two checks (about 4 seconds) before Tuck
+    // reacts, so brief glitches during animations are ignored.
+    private var consecutiveHighReadings = 0
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // autosaveName makes macOS remember where you ⌘-drag each item.
@@ -138,14 +144,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         isCollapsed = collapse
         watchTimer?.invalidate()
         watchTimer = nil
+        consecutiveHighReadings = 0
+        hiddenCountWhenTucked = nil
         if collapse {
-            // Give the bar a moment to re-lay out, then record what's hidden.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                guard let self, self.isCollapsed else { return }
-                self.hiddenCountWhenTucked = self.iconsBehindDivider()
-                self.watchTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-                    self?.checkForNewlySwallowedIcons()
-                }
+            // The first reading that sees the widened divider sets the
+            // baseline; later readings are compared against it.
+            watchTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+                self?.checkForNewlySwallowedIcons()
             }
         }
         divider.length = collapse ? collapsedDividerLength : NSStatusItem.variableLength
@@ -156,26 +161,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func checkForNewlySwallowedIcons() {
-        guard isCollapsed else { return }
-        let now = iconsBehindDivider()
-        if now > hiddenCountWhenTucked {
-            // Something new slid in behind the divider. Show it rather than
-            // hide it without being asked. Clicking the arrow again accepts
-            // the new set as hidden.
-            applyCollapsed(false)
-        } else if now < hiddenCountWhenTucked {
-            // A hidden app quit; lower the baseline so its return isn't
-            // treated as a new icon.
+        // Skip readings taken while the divider isn't laid out yet.
+        guard isCollapsed, let now = iconsBehindDivider() else { return }
+        guard let baseline = hiddenCountWhenTucked else {
             hiddenCountWhenTucked = now
+            return
+        }
+        if now > baseline {
+            consecutiveHighReadings += 1
+            if consecutiveHighReadings >= 2 {
+                log("Un-hid by itself: \(now) icons behind the divider, expected \(baseline)")
+                // Something new slid in behind the divider and stayed there.
+                // Show it rather than hide it without being asked. Clicking
+                // the arrow again accepts the new set as hidden.
+                applyCollapsed(false)
+            }
+        } else {
+            consecutiveHighReadings = 0
+            if now < baseline {
+                // A hidden app quit; lower the baseline so its return isn't
+                // treated as a new icon.
+                hiddenCountWhenTucked = now
+            }
         }
     }
 
     /// Counts menu bar icon windows that sit entirely left of the divider.
     /// Uses window positions only (no window titles), so it needs no
     /// Screen Recording permission.
-    private func iconsBehindDivider() -> Int {
+    /// Returns nil when the widened divider can't be found on the menu bar
+    /// (for example, mid-layout), so no decision is made from a bad reading.
+    private func iconsBehindDivider() -> Int? {
         guard let dividerFrame = divider.button?.window?.frame,
-              let primaryHeight = NSScreen.screens.first?.frame.height else { return 0 }
+              let primaryHeight = NSScreen.screens.first?.frame.height else { return nil }
         // Window-list coordinates have their origin at the top-left of the
         // primary display; AppKit's are bottom-left. Convert the divider's top
         // edge so we only count icons on the same display's menu bar (each
@@ -186,15 +204,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let windows = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID)
             as? [[String: Any]] ?? []
         let statusLayer = Int(CGWindowLevelForKey(.statusWindow))
-        var count = 0
+
+        // Collect the menu bar row the divider is on.
+        var icons: [(x: CGFloat, width: CGFloat)] = []
+        var dividerEdges: [CGFloat] = []
         for window in windows {
             guard (window[kCGWindowLayer as String] as? Int) == statusLayer,
                   let bounds = window[kCGWindowBounds as String] as? [String: CGFloat],
                   let x = bounds["X"], let y = bounds["Y"], let width = bounds["Width"],
-                  abs(y - dividerTop) < 2, width < 1_000 else { continue }
-            if x + width <= dividerFrame.minX + 1 { count += 1 }
+                  abs(y - dividerTop) < 2 else { continue }
+            if width >= 1_000 {
+                dividerEdges.append(x) // a copy of Tuck's widened divider
+            } else {
+                icons.append((x, width))
+            }
         }
-        return count
+
+        // While switching desktops or full-screen apps, macOS briefly draws a
+        // second copy of the whole menu bar, divider and hidden icons
+        // included. Count icons behind any copy of the divider, then divide
+        // by the number of copies so a duplicate bar doesn't look like new
+        // icons.
+        guard let rightmostEdge = dividerEdges.max() else { return nil }
+        let hidden = icons.filter { $0.x + $0.width <= rightmostEdge + 1 }.count
+        return hidden / dividerEdges.count
     }
 
     private func dividerIsLeftOfToggle() -> Bool {
@@ -215,6 +248,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         image.isTemplate = true
         return image
     }()
+
+    /// Appends a timestamped line to ~/Library/Logs/Tuck.log.
+    private func log(_ message: String) {
+        let url = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/Tuck.log")
+        let line = "\(ISO8601DateFormatter().string(from: Date())) \(message)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        if let handle = try? FileHandle(forWritingTo: url) {
+            handle.seekToEndOfFile()
+            handle.write(data)
+            try? handle.close()
+        } else {
+            try? data.write(to: url)
+        }
+    }
 
     // MARK: - Alerts
 
