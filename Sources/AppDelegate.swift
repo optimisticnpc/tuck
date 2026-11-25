@@ -33,6 +33,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // reacts, so brief glitches during animations are ignored.
     private var consecutiveHighReadings = 0
 
+    // Auto-hide: once the icons have been showing for this long, hide them
+    // again, unless you're using the menu bar right then.
+    private let autoHideDelay: TimeInterval = 10
+    private var autoHideTimer: Timer?
+    private var autoHideEnabled: Bool {
+        get { defaults.object(forKey: "autoHide") as? Bool ?? true }
+        set { defaults.set(newValue, forKey: "autoHide") }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // autosaveName makes macOS remember where you ⌘-drag each item.
         toggle.autosaveName = "TuckToggle"
@@ -53,6 +62,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             defaults.set(true, forKey: "hasLaunchedBefore")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.showHowTo() }
         } else {
+            // Ask once for the permission auto-move needs.
+            if !AXIsProcessTrusted() && !defaults.bool(forKey: "askedForAccessibility") {
+                defaults.set(true, forKey: "askedForAccessibility")
+                requestAccessibility()
+            }
             // Later runs (e.g. at login): tuck away once the bar has laid out.
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { self.setCollapsed(true) }
         }
@@ -85,6 +99,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         howTo.target = self
         menu.addItem(howTo)
 
+        let autoMoveItem = NSMenuItem(
+            title: AXIsProcessTrusted()
+                ? "Auto-Move New Icons" : "Auto-Move New Icons (needs Accessibility)…",
+            action: #selector(menuAutoMove), keyEquivalent: "")
+        autoMoveItem.target = self
+        autoMoveItem.state = AXIsProcessTrusted() ? .on : .off
+        menu.addItem(autoMoveItem)
+
+        let autoHide = NSMenuItem(title: "Hide Again After 10 Seconds",
+                                  action: #selector(menuAutoHide), keyEquivalent: "")
+        autoHide.target = self
+        autoHide.state = autoHideEnabled ? .on : .off
+        menu.addItem(autoHide)
+
         let login = NSMenuItem(title: "Open at Login", action: #selector(menuLogin), keyEquivalent: "")
         login.target = self
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
@@ -104,6 +132,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func menuToggle() { setCollapsed(!isCollapsed) }
     @objc private func menuHowTo() { showHowTo() }
+    @objc private func menuAutoHide() {
+        autoHideEnabled.toggle()
+        if autoHideEnabled && !isCollapsed {
+            scheduleAutoHide(after: autoHideDelay)
+        } else if !autoHideEnabled {
+            autoHideTimer?.invalidate()
+            autoHideTimer = nil
+        }
+    }
+    @objc private func menuAutoMove() {
+        if AXIsProcessTrusted() {
+            showAlert(
+                title: "Auto-move is on",
+                text: "To turn it off, switch Tuck off in System Settings → Privacy & Security → Accessibility. Tuck will then show new icons instead of moving them.")
+        } else {
+            requestAccessibility()
+        }
+    }
+
+    /// Shows macOS's own "allow Tuck to control this computer" prompt.
+    private func requestAccessibility() {
+        let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+    }
     @objc private func menuQuit() {
         // Leave the icons visible if Tuck quits.
         applyCollapsed(false)
@@ -146,6 +198,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         watchTimer = nil
         consecutiveHighReadings = 0
         hiddenCountWhenTucked = nil
+        autoHideTimer?.invalidate()
+        autoHideTimer = nil
+        if !collapse && autoHideEnabled {
+            scheduleAutoHide(after: autoHideDelay)
+        }
         if collapse {
             // The first reading that sees the widened divider sets the
             // baseline; later readings are compared against it.
@@ -170,11 +227,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if now > baseline {
             consecutiveHighReadings += 1
             if consecutiveHighReadings >= 2 {
-                log("Un-hid by itself: \(now) icons behind the divider, expected \(baseline)")
                 // Something new slid in behind the divider and stayed there.
-                // Show it rather than hide it without being asked. Clicking
-                // the arrow again accepts the new set as hidden.
-                applyCollapsed(false)
+                if AXIsProcessTrusted() {
+                    // Move it back out to the visible side, then hide again.
+                    autoMove(count: now - baseline)
+                } else {
+                    // Without permission to move it, show it rather than hide
+                    // it without being asked. Clicking the arrow again
+                    // accepts the new set as hidden.
+                    log("Un-hid by itself: \(now) icons behind the divider, expected \(baseline) (no Accessibility permission to move it)")
+                    applyCollapsed(false)
+                }
             }
         } else {
             consecutiveHighReadings = 0
@@ -189,6 +252,174 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Counts menu bar icon windows that sit entirely left of the divider.
     /// Uses window positions only (no window titles), so it needs no
     /// Screen Recording permission.
+    // MARK: - Auto-hide
+
+    private func scheduleAutoHide(after delay: TimeInterval) {
+        autoHideTimer?.invalidate()
+        autoHideTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            self?.autoHideIfIdle()
+        }
+    }
+
+    private func autoHideIfIdle() {
+        guard !isCollapsed, !isAutoMoving, autoHideEnabled else { return }
+        // Not while you're in the middle of something: pointer on the menu
+        // bar, a mouse button held, or a menu open (e.g. OneDrive's). Check
+        // again shortly.
+        if pointerIsOnMenuBar() || NSEvent.pressedMouseButtons != 0 || aMenuIsOpen() {
+            scheduleAutoHide(after: 3)
+            return
+        }
+        // If the divider is on the wrong side, hiding would trap the arrow.
+        // Stay showing quietly; clicking the arrow explains the problem.
+        guard dividerIsLeftOfToggle() else { return }
+        applyCollapsed(true)
+    }
+
+    private func pointerIsOnMenuBar() -> Bool {
+        let pointer = NSEvent.mouseLocation
+        return NSScreen.screens.contains { screen in
+            let menuBarHeight = screen.frame.maxY - screen.visibleFrame.maxY
+            return screen.frame.contains(pointer)
+                && pointer.y >= screen.frame.maxY - max(menuBarHeight, 40)
+        }
+    }
+
+    private func aMenuIsOpen() -> Bool {
+        let menuLevel = Int(CGWindowLevelForKey(.popUpMenuWindow))
+        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
+            as? [[String: Any]] ?? []
+        return windows.contains { ($0[kCGWindowLayer as String] as? Int) == menuLevel }
+    }
+
+    // MARK: - Auto-move
+
+    // An icon that an app adds (or re-adds) lands at the far left, behind the
+    // divider. Tuck moves it back by doing the same ⌘-drag you would: show
+    // everything, drag the newcomer to just right of the divider, hide again.
+    // Posting mouse events needs Accessibility permission.
+
+    private var isAutoMoving = false
+
+    private func autoMove(count: Int) {
+        guard !isAutoMoving else { return }
+        // Don't grab the mouse while you're using it. If you've touched the
+        // mouse or keyboard in the last 1.5 s, or a button is held, try again
+        // on the next check.
+        let anyInput = CGEventType(rawValue: ~0)!
+        let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput)
+        guard idle >= 1.5, NSEvent.pressedMouseButtons == 0 else { return }
+
+        isAutoMoving = true
+        applyCollapsed(false) // stops the watch timer too
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            self.moveNextIcon(remaining: count, attemptsLeft: count + 2)
+        }
+    }
+
+    private func moveNextIcon(remaining: Int, attemptsLeft: Int) {
+        if remaining == 0 {
+            isAutoMoving = false
+            log("Auto-moved a new icon out from behind the divider")
+            setCollapsed(true)
+            return
+        }
+        guard attemptsLeft > 0, let layout = expandedLayout(),
+              let newcomer = layout.behind.min(by: { $0.minX < $1.minX }) else {
+            isAutoMoving = false
+            log("Auto-move gave up; left everything showing")
+            return
+        }
+        let before = layout.behind.count
+        // Drop just inside the left edge of the arrow: past the divider, so
+        // the icon lands between the divider and the arrow.
+        let target = CGPoint(x: layout.toggle.minX + 3, y: layout.toggle.midY)
+        commandDrag(from: CGPoint(x: newcomer.midX, y: newcomer.midY), to: target)
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            let moved = (self.expandedLayout()?.behind.count ?? before) < before
+            self.moveNextIcon(remaining: moved ? remaining - 1 : remaining,
+                              attemptsLeft: attemptsLeft - 1)
+        }
+    }
+
+    /// With the divider at normal width: the icons left of it, plus the
+    /// arrow's frame, in window-list (top-left origin) coordinates, on the
+    /// widest display.
+    ///
+    /// Every display has its own copy of the menu bar. On a narrow one (a
+    /// laptop, especially with a notch) the left-most icons don't fit and
+    /// are out of sight, so the left-most icon you can see there is not the
+    /// newcomer. The widest display is the one most likely to show them all.
+    private func expandedLayout() -> (behind: [CGRect], toggle: CGRect)? {
+        guard let dividerFrame = divider.button?.window?.frame,
+              let toggleFrame = toggle.button?.window?.frame,
+              let ownScreen = divider.button?.window?.screen,
+              let target = NSScreen.screens.max(by: { $0.frame.width < $1.frame.width }),
+              let primaryHeight = NSScreen.screens.first?.frame.height else { return nil }
+        // Icons sit the same distance from the right edge on every display,
+        // so shift Tuck's own frames across to the target display.
+        let shift = target.frame.maxX - ownScreen.frame.maxX
+        let rowTop = primaryHeight - target.frame.maxY
+        func onTarget(_ r: NSRect) -> CGRect {
+            CGRect(x: r.minX + shift, y: rowTop, width: r.width, height: r.height)
+        }
+        let dividerRect = onTarget(dividerFrame)
+        let toggleRect = onTarget(toggleFrame)
+
+        let windows = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID)
+            as? [[String: Any]] ?? []
+        let statusLayer = Int(CGWindowLevelForKey(.statusWindow))
+        var behind: [CGRect] = []
+        for window in windows {
+            guard (window[kCGWindowLayer as String] as? Int) == statusLayer,
+                  let dict = window[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: dict),
+                  abs(rect.minY - rowTop) < 2,
+                  rect.width < 1_000,
+                  // A few points of slack: the copies don't line up exactly.
+                  rect.maxX <= dividerRect.minX + 4 else { continue }
+            // Only icons you could actually see and click on that display.
+            guard rect.minX >= target.frame.minX else { return nil }
+            behind.append(rect)
+        }
+        return (behind, toggleRect)
+    }
+
+    /// Holds ⌘ and drags with the left button from one point to another,
+    /// then puts the pointer back where it was.
+    private func commandDrag(from start: CGPoint, to end: CGPoint) {
+        let savedPointer = CGEvent(source: nil)?.location
+        let source = CGEventSource(stateID: .hidSystemState)
+
+        func postMouse(_ type: CGEventType, at point: CGPoint) {
+            let event = CGEvent(mouseEventSource: source, mouseType: type,
+                                mouseCursorPosition: point, mouseButton: .left)
+            event?.flags = .maskCommand
+            event?.post(tap: .cghidEventTap)
+            usleep(15_000)
+        }
+        func postCommandKey(down: Bool) {
+            let event = CGEvent(keyboardEventSource: source, virtualKey: 0x37, keyDown: down)
+            event?.flags = down ? .maskCommand : []
+            event?.post(tap: .cghidEventTap)
+            usleep(15_000)
+        }
+
+        postCommandKey(down: true)
+        postMouse(.mouseMoved, at: start)
+        postMouse(.leftMouseDown, at: start)
+        let steps = 15
+        for step in 1...steps {
+            let t = CGFloat(step) / CGFloat(steps)
+            postMouse(.leftMouseDragged,
+                      at: CGPoint(x: start.x + (end.x - start.x) * t, y: start.y))
+        }
+        postMouse(.leftMouseUp, at: end)
+        postCommandKey(down: false)
+        if let savedPointer { CGWarpMouseCursorPosition(savedPointer) }
+    }
+
     /// Returns nil when the widened divider can't be found on the menu bar
     /// (for example, mid-layout), so no decision is made from a bad reading.
     private func iconsBehindDivider() -> Int? {
