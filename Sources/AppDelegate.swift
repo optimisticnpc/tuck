@@ -37,6 +37,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // again, unless you're using the menu bar right then.
     private let autoHideDelay: TimeInterval = 10
     private var autoHideTimer: Timer?
+    // Set when Tuck showed everything because a new icon slid behind the
+    // divider and it couldn't move it. Auto-hide then waits for you, because
+    // hiding again would tuck the newcomer away and make it part of the
+    // hidden set without you choosing that. Clicking the arrow clears it.
+    private var waitingForUserAfterNewIcon = false
     private var autoHideEnabled: Bool {
         get { defaults.object(forKey: "autoHide") as? Bool ?? true }
         set { defaults.set(newValue, forKey: "autoHide") }
@@ -81,6 +86,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if isRightClick {
             showMenu()
         } else {
+            waitingForUserAfterNewIcon = false
             setCollapsed(!isCollapsed)
         }
     }
@@ -130,7 +136,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         toggle.menu = nil
     }
 
-    @objc private func menuToggle() { setCollapsed(!isCollapsed) }
+    @objc private func menuToggle() {
+        waitingForUserAfterNewIcon = false
+        setCollapsed(!isCollapsed)
+    }
     @objc private func menuHowTo() { showHowTo() }
     @objc private func menuAutoHide() {
         autoHideEnabled.toggle()
@@ -200,7 +209,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hiddenCountWhenTucked = nil
         autoHideTimer?.invalidate()
         autoHideTimer = nil
-        if !collapse && autoHideEnabled {
+        if !collapse && autoHideEnabled && !waitingForUserAfterNewIcon {
             scheduleAutoHide(after: autoHideDelay)
         }
         if collapse {
@@ -235,7 +244,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     // Without permission to move it, show it rather than hide
                     // it without being asked. Clicking the arrow again
                     // accepts the new set as hidden.
-                    log("Un-hid by itself: \(now) icons behind the divider, expected \(baseline) (no Accessibility permission to move it)")
+                    log("Un-hid by itself: \(now) icons behind the divider, expected \(baseline) (no Accessibility permission to move it); auto-hide paused until you click the arrow")
+                    waitingForUserAfterNewIcon = true
                     applyCollapsed(false)
                 }
             }
@@ -262,7 +272,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func autoHideIfIdle() {
-        guard !isCollapsed, !isAutoMoving, autoHideEnabled else { return }
+        guard !isCollapsed, !isAutoMoving, autoHideEnabled, !waitingForUserAfterNewIcon else { return }
         // Not while you're in the middle of something: pointer on the menu
         // bar, a mouse button held, or a menu open (e.g. OneDrive's). Check
         // again shortly.
@@ -327,7 +337,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard attemptsLeft > 0, let layout = expandedLayout(),
               let newcomer = layout.behind.min(by: { $0.minX < $1.minX }) else {
             isAutoMoving = false
-            log("Auto-move gave up; left everything showing")
+            waitingForUserAfterNewIcon = true
+            autoHideTimer?.invalidate()
+            autoHideTimer = nil
+            log("Auto-move gave up; left everything showing until you click the arrow")
             return
         }
         let before = layout.behind.count
