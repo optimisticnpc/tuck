@@ -61,6 +61,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         divider.button?.toolTip = "Tuck divider: ⌘-drag icons to the left of this to hide them."
 
         applyCollapsed(false)
+        slotTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            self?.watchVisibleRow()
+        }
 
         if !defaults.bool(forKey: "hasLaunchedBefore") {
             // First run: stay expanded so the divider is visible, and explain.
@@ -311,6 +314,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var isAutoMoving = false
 
+    // Where to put a re-added icon back. Apps like Outlook remove their icon
+    // and add it again; the new copy lands behind the divider. Tuck watches
+    // the visible icons right of the arrow, and when one disappears it notes
+    // how many icons were to its right. Auto-move then drops the newcomer
+    // into that same spot instead of next to the arrow.
+    // Each icon is its own window with its own ID, so this works even when
+    // two neighbours are the same width.
+    private var visibleRowIDs: [CGWindowID]?
+    private var vanishedSlot: (iconsToRight: Int, at: Date)?
+    private let vanishedSlotLifetime: TimeInterval = 30 * 60
+    private var slotTimer: Timer?
+    private var lastDropDescription = ""
+
     private func autoMove(count: Int) {
         guard !isAutoMoving else { return }
         // Don't grab the mouse while you're using it. If you've touched the
@@ -330,7 +346,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func moveNextIcon(remaining: Int, attemptsLeft: Int) {
         if remaining == 0 {
             isAutoMoving = false
-            log("Auto-moved a new icon out from behind the divider")
+            log("Auto-moved a new icon out from behind the divider (\(lastDropDescription))")
             setCollapsed(true)
             return
         }
@@ -344,10 +360,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         let before = layout.behind.count
-        // Drop just past the right edge of the arrow, so the icon lands
-        // right of the arrow with your other visible icons, not in the gap
-        // between the divider and the arrow.
-        let target = CGPoint(x: layout.toggle.maxX + 3, y: layout.toggle.midY)
+        let target = dropTarget(in: layout)
+        lastDropDescription = target.x == layout.toggle.maxX + 3
+            ? "dropped right of the arrow" : "put back where an icon had vanished"
         commandDrag(from: CGPoint(x: newcomer.midX, y: newcomer.midY), to: target)
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
@@ -355,6 +370,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.moveNextIcon(remaining: moved ? remaining - 1 : remaining,
                               attemptsLeft: attemptsLeft - 1)
         }
+    }
+
+    /// Where to drop a newcomer: back in the spot an icon recently vanished
+    /// from, if Tuck saw one go; otherwise just right of the arrow, with your
+    /// other visible icons rather than in the gap left of the arrow.
+    private func dropTarget(in layout: (behind: [CGRect], visible: [CGRect], toggle: CGRect)) -> CGPoint {
+        let y = layout.toggle.midY
+        defer { vanishedSlot = nil } // one icon per remembered spot
+        if let slot = vanishedSlot,
+           Date().timeIntervalSince(slot.at) < vanishedSlotLifetime,
+           slot.iconsToRight <= layout.visible.count {
+            if slot.iconsToRight == 0, let last = layout.visible.last {
+                // It was the right-most movable icon: drop on the right part
+                // of the current last icon.
+                return CGPoint(x: last.maxX - 3, y: y)
+            }
+            if slot.iconsToRight > 0 {
+                // Drop on the left edge of the icon that was its right-hand
+                // neighbour, so it lands just left of that icon.
+                let neighbour = layout.visible[layout.visible.count - slot.iconsToRight]
+                return CGPoint(x: neighbour.minX + 3, y: y)
+            }
+        }
+        return CGPoint(x: layout.toggle.maxX + 3, y: y)
+    }
+
+    /// Runs every 2 seconds: notices when a visible icon right of the arrow
+    /// disappears altogether, and remembers its spot (see `vanishedSlot`).
+    private func watchVisibleRow() {
+        guard !isAutoMoving, let toggleFrame = toggle.button?.window?.frame,
+              let primaryHeight = NSScreen.screens.first?.frame.height else { return }
+        let rowTop = primaryHeight - toggleFrame.maxY
+        let windows = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID)
+            as? [[String: Any]] ?? []
+        let statusLayer = Int(CGWindowLevelForKey(.statusWindow))
+        var allIDs = Set<CGWindowID>()
+        var row: [(id: CGWindowID, x: CGFloat)] = []
+        for window in windows {
+            guard (window[kCGWindowLayer as String] as? Int) == statusLayer,
+                  let id = window[kCGWindowNumber as String] as? CGWindowID else { continue }
+            allIDs.insert(id)
+            guard let dict = window[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: dict),
+                  abs(rect.minY - rowTop) < 2, rect.width < 1_000,
+                  rect.minX >= toggleFrame.maxX - 1 else { continue }
+            row.append((id, rect.minX))
+        }
+        let now = row.sorted { $0.x < $1.x }.map(\.id)
+        defer { visibleRowIDs = now }
+        guard let previous = visibleRowIDs else { return }
+        // Only icons gone from the menu bar entirely. One you ⌘-dragged
+        // behind the divider keeps its window, so it doesn't count.
+        let gone = previous.enumerated().filter { !allIDs.contains($0.element) }
+        guard gone.count == 1, let index = gone.first?.offset else { return }
+        let toRight = previous[(index + 1)...].filter { allIDs.contains($0) }.count
+        vanishedSlot = (toRight, Date())
+        log("An icon vanished from the visible side with \(toRight) icons to its right; a re-added icon goes back there")
     }
 
     /// With the divider at normal width: the icons left of it, plus the
@@ -365,7 +437,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// laptop, especially with a notch) the left-most icons don't fit and
     /// are out of sight, so the left-most icon you can see there is not the
     /// newcomer. The widest display is the one most likely to show them all.
-    private func expandedLayout() -> (behind: [CGRect], toggle: CGRect)? {
+    private func expandedLayout() -> (behind: [CGRect], visible: [CGRect], toggle: CGRect)? {
         guard let dividerFrame = divider.button?.window?.frame,
               let toggleFrame = toggle.button?.window?.frame,
               let ownScreen = divider.button?.window?.screen,
@@ -385,19 +457,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             as? [[String: Any]] ?? []
         let statusLayer = Int(CGWindowLevelForKey(.statusWindow))
         var behind: [CGRect] = []
+        var visible: [CGRect] = []
         for window in windows {
             guard (window[kCGWindowLayer as String] as? Int) == statusLayer,
                   let dict = window[kCGWindowBounds as String] as? NSDictionary,
                   let rect = CGRect(dictionaryRepresentation: dict),
                   abs(rect.minY - rowTop) < 2,
-                  rect.width < 1_000,
-                  // A few points of slack: the copies don't line up exactly.
-                  rect.maxX <= dividerRect.minX + 4 else { continue }
+                  rect.width < 1_000 else { continue }
+            // Icons right of the arrow, for putting a newcomer back in place.
+            if rect.minX >= toggleRect.maxX - 1 {
+                visible.append(rect)
+                continue
+            }
+            // A few points of slack: the copies don't line up exactly.
+            guard rect.maxX <= dividerRect.minX + 4 else { continue }
             // Only icons you could actually see and click on that display.
             guard rect.minX >= target.frame.minX else { return nil }
             behind.append(rect)
         }
-        return (behind, toggleRect)
+        visible.sort { $0.minX < $1.minX }
+        return (behind, visible, toggleRect)
     }
 
     /// Holds ⌘ and drags with the left button from one point to another,
