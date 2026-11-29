@@ -344,9 +344,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         let before = layout.behind.count
-        // Drop just inside the left edge of the arrow: past the divider, so
-        // the icon lands between the divider and the arrow.
-        let target = CGPoint(x: layout.toggle.minX + 3, y: layout.toggle.midY)
+        // Drop just past the right edge of the arrow, so the icon lands
+        // right of the arrow with your other visible icons, not in the gap
+        // between the divider and the arrow.
+        let target = CGPoint(x: layout.toggle.maxX + 3, y: layout.toggle.midY)
         commandDrag(from: CGPoint(x: newcomer.midX, y: newcomer.midY), to: target)
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
